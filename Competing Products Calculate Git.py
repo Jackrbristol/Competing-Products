@@ -10,8 +10,9 @@ import sympy as sp
 from tqdm import tqdm
 import time
 
+
 class StoichiometricEquationGenerator:
-    def __init__(self, max_coefficient=15, api_key="API Key"):
+    def __init__(self, max_coefficient=10, api_key="API Key"):
         self.element_pattern = re.compile(
             r'([A-Z][a-z]*)(\d*)')  # Uppercase with 0 or more lowercase followed by a number
         self.max_coefficient = max_coefficient
@@ -164,6 +165,20 @@ class StoichiometricEquationGenerator:
         else:
             reaction_energy_per_atom = 0
 
+        # Calculate energy per Ti2AlC precursor (the first reactant in our specific case)
+        # Find the coefficient for Ti2AlC in the reactants
+        ti2alc_coeff = 0
+        for coeff, formula in reactants:
+            if formula == 'Ti2AlC':
+                ti2alc_coeff = coeff
+                break
+
+        # Calculate energy per mole of Ti2AlC precursor
+        if ti2alc_coeff > 0:
+            energy_per_precursor = reaction_energy_total / ti2alc_coeff
+        else:
+            energy_per_precursor = None
+
         # Build expanded formula string
         product_sum = " + ".join(product_terms)
         reactant_sum = " + ".join(reactant_terms)
@@ -175,7 +190,7 @@ class StoichiometricEquationGenerator:
         product_energy_str = "; ".join([f"{item['coeff']}×{item['formula']}: {item['energy_per_atom']:.3f} eV/atom"
                                         for item in product_energy_details])
 
-        return (reaction_energy_total, reaction_energy_per_atom, expanded_formula,
+        return (reaction_energy_total, reaction_energy_per_atom, energy_per_precursor, expanded_formula,
                 reactant_energy_str, product_energy_str, total_atoms_in_reaction)
 
     def parse_formula(self, formula):
@@ -306,7 +321,7 @@ class StoichiometricEquationGenerator:
         # Convert defaultdict to dict for comparison
         return dict(left_elements) == dict(right_elements)
 
-    def generate_reactions(self, left_side, known_compounds, max_products=5):
+    def generate_reactions(self, left_side, known_compounds, max_products=4):
         reactions = []
 
         # Parse left side elements and total counts (without coefficient prefixes)
@@ -356,7 +371,7 @@ class StoichiometricEquationGenerator:
 
             for product_comb in combinations(valid_compounds, num_products):
                 product_combs_tried += 1
-                if product_combs_tried % 500000000 == 0:
+                if product_combs_tried % 5000000000 == 0:
                     print(f"  Tested {product_combs_tried} combinations, found {found_this_round} so far...")
 
                 products = [p.strip() for p in product_comb]
@@ -393,7 +408,8 @@ class StoichiometricEquationGenerator:
                         reaction = {
                             'reactants': list(zip(reactant_coeffs, reactant_forms)),
                             'products': list(zip(product_coeffs, products)),
-                            'balanced': True
+                            'balanced': True,
+                            'num_products': num_products  # Add number of products to reaction data
                         }
 
                         # Create canonical reaction string for duplicate checking
@@ -431,7 +447,7 @@ class StoichiometricEquationGenerator:
 
 def remove_duplicate_reactions(reactions):
     """Remove duplicate reactions based on canonical string representation"""
-    generator = StoichiometricEquationGenerator(max_coefficient=15)
+    generator = StoichiometricEquationGenerator(max_coefficient=10)
     seen = set()
     unique_reactions = []
 
@@ -456,8 +472,8 @@ def calculate_energies_for_reactions(reactions, generator):
         # Format the reaction string
         reaction_str = generator.format_reaction(reaction_data)
 
-        # Calculate reaction energy
-        (reaction_energy_total, reaction_energy_per_atom, expanded_formula,
+        # Calculate reaction energy - note: returns 7 values now
+        (reaction_energy_total, reaction_energy_per_atom, energy_per_precursor, expanded_formula,
          reactant_energy_str, product_energy_str,
          total_atoms) = generator.calculate_reaction_energy_with_expanded_formula(reaction_data)
 
@@ -470,12 +486,14 @@ def calculate_energies_for_reactions(reactions, generator):
                 'formatted': reaction_str,
                 'reaction_energy_total': reaction_energy_total,
                 'reaction_energy_per_atom': reaction_energy_per_atom,
+                'energy_per_precursor': energy_per_precursor,  # This is the new field
                 'expanded_formula': expanded_formula,
                 'reactant_energy_details': reactant_energy_str,
                 'product_energy_details': product_energy_str,
                 'total_atoms': total_atoms,
                 'x_coeff': reaction_data.get('x_coeff', 0),
-                'y_coeff': reaction_data.get('y_coeff', 0)
+                'y_coeff': reaction_data.get('y_coeff', 0),
+                'num_products': reaction_data.get('num_products', 0)
             }
             enriched_reactions.append(enriched_data)
         else:
@@ -491,65 +509,124 @@ def calculate_energies_for_reactions(reactions, generator):
     return enriched_reactions
 
 
-def save_reactions_to_excel(enriched_reactions, filename="File Name.xlsx"):
-    """Save all reactions with energy data to an Excel file"""
+def save_reactions_to_excel(enriched_reactions, filename="FILE NAME.xlsx"):
+    """Save all reactions with energy data to an Excel file, with separate tabs by number of products"""
     if not enriched_reactions:
         print("No reactions to save.")
         return
 
-    # Create a DataFrame
+    # Create a DataFrame with all reactions
     data = []
     for rxn in enriched_reactions:
+        # Convert energy values to float if they're not None
+        energy_per_precursor = rxn['energy_per_precursor']
+        if energy_per_precursor is not None:
+            energy_per_precursor = float(energy_per_precursor)
+
         data.append({
             'Reaction': rxn['formatted'],
-            'Reaction Energy (eV/rxn)': rxn['reaction_energy_total'],
-            'Reaction Energy (eV/atom)': rxn['reaction_energy_per_atom'],
+            'Reaction Energy (eV/rxn)': float(rxn['reaction_energy_total']) if rxn[
+                                                                                   'reaction_energy_total'] is not None else None,
+            'Reaction Energy (eV/atom)': float(rxn['reaction_energy_per_atom']) if rxn[
+                                                                                       'reaction_energy_per_atom'] is not None else None,
+            'Energy per Ti2AlC (eV/mol)': energy_per_precursor,
             'Expanded Formula': rxn['expanded_formula'],
             'Reactant eV/atom': rxn['reactant_energy_details'],
             'Product eV/atom': rxn['product_energy_details'],
             'x_coeff': rxn['x_coeff'],
             'y_coeff': rxn['y_coeff'],
+            'Num Products': rxn['num_products'],
             'Total Atoms': rxn['total_atoms']
         })
 
-    df = pd.DataFrame(data)
+    df_all = pd.DataFrame(data)
+
+    # Convert numeric columns to proper numeric types, coercing errors to NaN
+    numeric_columns = ['Reaction Energy (eV/rxn)', 'Reaction Energy (eV/atom)',
+                       'Energy per Ti2AlC (eV/mol)', 'Total Atoms']
+    for col in numeric_columns:
+        df_all[col] = pd.to_numeric(df_all[col], errors='coerce')
 
     # Sort by reaction energy (ascending - most negative first)
-    df = df.sort_values('Reaction Energy (eV/rxn)')
+    df_all = df_all.sort_values('Reaction Energy (eV/rxn)', na_position='last')
 
     # Save to Excel with multiple sheets
     with pd.ExcelWriter(filename, engine='openpyxl') as writer:
         # Main sheet with all data
-        df.to_excel(writer, sheet_name='Reaction Analysis', index=False)
+        df_all.to_excel(writer, sheet_name='All Reactions', index=False)
+
+        # Create separate sheets for each number of products
+        product_counts = sorted(df_all['Num Products'].unique())
+
+        for num_products in product_counts:
+            sheet_name = f'{num_products} Product{"s" if num_products > 1 else ""}'
+
+            # Filter reactions with this number of products
+            df_filtered = df_all[df_all['Num Products'] == num_products].copy()
+
+            # Sort by energy per precursor for this sheet (only if column has numeric values)
+            if not df_filtered['Energy per Ti2AlC (eV/mol)'].isna().all():
+                df_filtered = df_filtered.sort_values('Energy per Ti2AlC (eV/mol)', na_position='last')
+
+            # Write to sheet
+            df_filtered.to_excel(writer, sheet_name=sheet_name, index=False)
 
         # Summary sheet
-        summary_df = pd.DataFrame({
-            'Metric': ['Total Reactions', 'Average Energy (eV/rxn)', 'Average Energy (eV/atom)',
-                       'Min Energy (eV/rxn)', 'Max Energy (eV/rxn)'],
-            'Value': [len(df), df['Reaction Energy (eV/rxn)'].mean(),
-                      df['Reaction Energy (eV/atom)'].mean(),
-                      df['Reaction Energy (eV/rxn)'].min(),
-                      df['Reaction Energy (eV/rxn)'].max()]
-        })
-        summary_df.to_excel(writer, sheet_name='Summary', index=False)
+        summary_data = []
+
+        # Overall statistics
+        summary_data.append(['Metric', 'Value', ''])
+        summary_data.append(['Total Reactions', len(df_all), ''])
+        summary_data.append(['Average Energy (eV/rxn)', df_all['Reaction Energy (eV/rxn)'].mean(), ''])
+        summary_data.append(['Average Energy (eV/atom)', df_all['Reaction Energy (eV/atom)'].mean(), ''])
+        summary_data.append(['Average Energy per Ti2AlC (eV/mol)', df_all['Energy per Ti2AlC (eV/mol)'].mean(), ''])
+        summary_data.append(['Min Energy (eV/rxn)', df_all['Reaction Energy (eV/rxn)'].min(), ''])
+        summary_data.append(['Max Energy (eV/rxn)', df_all['Reaction Energy (eV/rxn)'].max(), ''])
+        summary_data.append(['', '', ''])
+
+        # Statistics by number of products
+        summary_data.append(['Statistics by Number of Products', '', ''])
+        summary_data.append(['Num Products', 'Count', 'Avg Energy per Ti2AlC (eV/mol)'])
+
+        for num_products in product_counts:
+            df_subset = df_all[df_all['Num Products'] == num_products]
+            avg_energy = df_subset['Energy per Ti2AlC (eV/mol)'].mean()
+            summary_data.append([
+                num_products,
+                len(df_subset),
+                avg_energy if not pd.isna(avg_energy) else 'N/A'
+            ])
+
+        summary_df = pd.DataFrame(summary_data)
+        summary_df.to_excel(writer, sheet_name='Summary', index=False, header=False)
+
+        # Top 10 most exothermic reactions (by energy per precursor) - only if we have valid numeric data
+        valid_energy_data = df_all.dropna(subset=['Energy per Ti2AlC (eV/mol)'])
+        if not valid_energy_data.empty:
+            top_exothermic = valid_energy_data.nsmallest(min(10, len(valid_energy_data)), 'Energy per Ti2AlC (eV/mol)')[
+                ['Reaction', 'Energy per Ti2AlC (eV/mol)', 'Reaction Energy (eV/rxn)', 'Num Products']
+            ].copy()
+            top_exothermic.to_excel(writer, sheet_name='Top 10 Exothermic', index=False)
 
     print(f"Saved {len(enriched_reactions)} reactions with energy data to {filename}")
-    print(f"Average reaction energy: {df['Reaction Energy (eV/rxn)'].mean():.3f} eV/rxn")
-    print(f"Most exothermic: {df['Reaction Energy (eV/rxn)'].min():.3f} eV/rxn")
-    print(f"Most endothermic: {df['Reaction Energy (eV/rxn)'].max():.3f} eV/rxn")
+    print(f"Average reaction energy: {df_all['Reaction Energy (eV/rxn)'].mean():.3f} eV/rxn")
+    print(f"Average energy per Ti2AlC: {df_all['Energy per Ti2AlC (eV/mol)'].mean():.3f} eV/mol")
+    print(f"Most exothermic per Ti2AlC: {df_all['Energy per Ti2AlC (eV/mol)'].min():.3f} eV/mol")
+    print(f"Most endothermic per Ti2AlC: {df_all['Energy per Ti2AlC (eV/mol)'].max():.3f} eV/mol")
+    print(f"Reactions grouped into {len(product_counts)} tabs by number of products")
 
 
 def main():
-    # Set max coefficient to 15 as per your requirement
+    # Set max coefficient to 5 as per your requirement
     API_KEY = "API Key"
-    generator = StoichiometricEquationGenerator(max_coefficient=15, api_key=API_KEY)
+    generator = StoichiometricEquationGenerator(max_coefficient=10, api_key=API_KEY)
 
-    # Define the range of coefficients you want to test (1 to 15)
-    max_x = 15
-    max_y = 15
+    # Define the range of coefficients you want to test (1 to 5)
+    max_x = 10
+    max_y = 10
 
     known_compounds = [
-        "Compounds and Elements"
+        "Elements"
     ]
 
     # Time the entire process
@@ -565,14 +642,14 @@ def main():
             if gcd(x, y) != 1:
                 continue  # skip scaled duplicates
 
-            left_side = [f'{x}Bi2NbO5F', f'{y}HCl']
+            left_side = [f'{x}Ti2AlC', f'{y}ZnCl2']
 
             print(f"\n{'=' * 60}")
             print(f"Testing: {' + '.join(left_side)}")
             print(f"{'=' * 60}")
 
             start_time = time.time()
-            reactions = generator.generate_reactions(left_side, known_compounds, max_products=5)
+            reactions = generator.generate_reactions(left_side, known_compounds, max_products=4)
             end_time = time.time()
 
             total_reactions += len(reactions)
@@ -580,7 +657,7 @@ def main():
             print(f"Generated {len(reactions)} reactions in {end_time - start_time:.2f} seconds")
 
             if reactions:
-                print(f"\nFound {len(reactions)} balanced reactions for {x}Bi2NbO5F + {y}HCl:")
+                print(f"\nFound {len(reactions)} balanced reactions for {x}Ti2AlC + {y}ZnCl2:")
                 for i, reaction in enumerate(reactions, 1):
                     formatted_reaction = generator.format_reaction(reaction)
                     print(f"{i}. {formatted_reaction}")
@@ -592,17 +669,18 @@ def main():
                         'balanced': reaction['balanced'],
                         'formatted': formatted_reaction,
                         'x_coeff': x,
-                        'y_coeff': y
+                        'y_coeff': y,
+                        'num_products': reaction['num_products']
                     }
                     all_reactions.append(reaction_data)
 
             else:
-                print(f"No balanced reactions found for {x}Bi2NbO5F + {y}HCl")
+                print(f"No balanced reactions found for {x}Ti2AlC + {y}ZnCl2")
 
     total_end_time = time.time()
     print(f"\n{'=' * 60}")
     print(f"SUMMARY: Generated {total_reactions} total reactions in {total_end_time - total_start_time:.2f} seconds")
-    print(f"Tested all combinations from 1 to {max_x} for Bi2NbO5F and 1 to {max_y} for HCl")
+    print(f"Tested all combinations from 1 to {max_x} for Ti2AlC and 1 to {max_y} for ZnCl2")
     print(f"{'=' * 60}")
 
     # Calculate reaction energies
@@ -615,12 +693,11 @@ def main():
 
         # Save reactions with energy data to Excel
         if enriched_reactions:
-            save_reactions_to_excel(enriched_reactions, "File Name.xlsx")
+            save_reactions_to_excel(enriched_reactions, "FILE NAME.xlsx")
         else:
             print("No reactions with complete energy data to save.")
     else:
         print("No reactions were generated to save.")
-
 
 if __name__ == "__main__":
     main()
